@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { StackActions, useNavigation } from '@react-navigation/native';
-import { LOCATION_TAGGING_ENABLED } from '../config';
+import { LOCATION_TAGGING_ENABLED, MEAL_PLANS_ENABLED } from '../config';
 import { analytics } from '../lib/analytics';
 import { priceSymbol } from '../lib/price';
 import { relativeTime } from '../lib/time';
@@ -163,6 +163,17 @@ function PostCardView({
             hint: 'Send inside NiblGo or copy a link',
             icon: 'paper-plane-outline' as const,
             onPress: () => onShare(post),
+          },
+        ]
+      : []),
+    // Only a post with a recipe: that's something you can cook.
+    ...(MEAL_PLANS_ENABLED && post.recipe
+      ? [
+          {
+            key: 'meal-plan',
+            label: 'Add to meal plan',
+            icon: 'calendar-outline' as const,
+            onPress: () => navigation.navigate('AddToPlan', { postId: post.id }),
           },
         ]
       : []),
@@ -479,7 +490,19 @@ function PostCardView({
         ) : null}
         {showRecipe && post.recipe ? (
           <View style={{ marginTop: spacing.md }}>
-            <RecipeCardView recipe={post.recipe} />
+            <RecipeCardView
+              recipe={post.recipe}
+              onAddToGrocery={
+                MEAL_PLANS_ENABLED
+                  ? () =>
+                      navigation.navigate('GroceryAdd', {
+                        mode: 'extra',
+                        meal: post.recipe!.title,
+                        ingredients: post.recipe!.ingredients,
+                      })
+                  : undefined
+              }
+            />
           </View>
         ) : null}
       </View>

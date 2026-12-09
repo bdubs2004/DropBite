@@ -43,7 +43,11 @@ expected_columns(tbl, col, fixed_by) as (
     ('comments',     'image_url',             '0015_comment_photos.sql'),
     ('comments',     'parent_id',             '0016_comment_replies.sql'),
     ('posts',        'hashtags',              '0039_hashtags.sql'),
-    ('posts',        'price_level',           '0040_price_level.sql')
+    ('posts',        'price_level',           '0040_price_level.sql'),
+    ('notifications','detail',                '0044_meal_plan_notifications.sql'),
+    ('notifications','plan_item_id',          '0044_meal_plan_notifications.sql'),
+    ('meal_plan_items','recipe_id',           '0045_my_recipes.sql'),
+    ('grocery_items','item_key',              '0046_grocery_list.sql')
 ),
 
 -- Functions the policies call. A missing one breaks every policy that uses it.
@@ -412,6 +416,25 @@ checks(grp, item, status) as (
         then 'OLD VERSION — run upgrade_all.sql (0042)'
       when not has_function_privilege('anon', 'public.get_post_preview(uuid)', 'EXECUTE')
         then 'SHARED LINKS CAN''T PREVIEW — run upgrade_all.sql (0042)'
+      else 'OK'
+    end
+
+  union all
+
+  -- Meal plans and families (0043): there, read-only to the app (changes go
+  -- through the plan and family functions), rate limited.
+  select 20, 'meal plans and families',
+    case
+      when to_regclass('public.meal_plan_items') is null or to_regclass('public.families') is null
+        -- 0045 adds a fifth argument (a recipe of your own); either shape is there.
+        or (to_regprocedure('public.add_plan_item(date, text, uuid, text)') is null
+            and to_regprocedure('public.add_plan_item(date, text, uuid, text, uuid)') is null)
+        then 'MISSING — run upgrade_all.sql (0043)'
+      when has_table_privilege('authenticated', 'public.meal_plan_items', 'INSERT')
+        or has_table_privilege('authenticated', 'public.meal_plan_items', 'UPDATE')
+        or has_table_privilege('authenticated', 'public.family_members', 'INSERT')
+        or has_table_privilege('authenticated', 'public.family_members', 'UPDATE')
+        then 'THE APP CAN WRITE PLANS OR FAMILIES DIRECTLY — run upgrade_all.sql (0043)'
       else 'OK'
     end
 
