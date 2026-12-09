@@ -222,7 +222,13 @@ export type NotificationType =
   /** Liked one of your comments (comment_id is the comment). */
   | 'comment_like'
   /** Replied to your comment (comment_id is the reply). */
-  | 'reply';
+  | 'reply'
+  /** Someone in your family put a meal straight on the plan (detail says what and when). */
+  | 'plan_add'
+  /** Someone in your family asked for a meal; it waits for the admin. */
+  | 'plan_request'
+  /** The family admin approved a meal you asked for. */
+  | 'plan_approved';
 
 /**
  * "Marge liked your post." Written by database triggers, never by the client,
@@ -244,6 +250,8 @@ export interface AppNotification {
   post?: Post | null;
   /** The comment's text, for a comment, reply or comment-like notification. */
   comment_text?: string | null;
+  /** Meal plan kinds: "Pot roast for Thursday dinner". */
+  detail?: string | null;
 }
 
 /** A person shown on the Discover page, with a taste of what they post. */
@@ -376,3 +384,89 @@ export interface NewPostInput {
   /** $ / $$ / $$$ (src/lib/price.ts), or null. */
   price_level?: 1 | 2 | 3 | null;
 }
+
+/** A family sharing one meal plan. Its admin is whoever made it. */
+export interface Family {
+  id: string;
+  name: string;
+  admin_id: string;
+  created_at: string;
+}
+
+export interface FamilyMember {
+  user: User;
+  status: 'invited' | 'active';
+  is_admin: boolean;
+}
+
+/** Your family (if any), who's in it, and invites waiting for you. */
+export interface FamilyState {
+  family: Family | null;
+  am_admin: boolean;
+  members: FamilyMember[];
+  invites: { family: Family; invited_by: User | null }[];
+}
+
+/**
+ * A recipe card of your own, made on the meal plan (written by hand or
+ * formatted by the AI) and saved so you can plan it again.
+ */
+export interface MyRecipe {
+  id: string;
+  user_id: string;
+  title: string;
+  ingredients: Ingredient[];
+  steps: string[];
+  cook_time_minutes: number | null;
+  ai_generated: boolean;
+  user_edited: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** What it takes to save one (a new one has no id). */
+export interface MyRecipeInput {
+  id?: string;
+  title: string;
+  ingredients: Ingredient[];
+  steps: string[];
+  cook_time_minutes: number | null;
+  ai_generated: boolean;
+  user_edited: boolean;
+}
+
+/** A meal on a plan: a post (usually with a recipe), a name, or a name with a recipe of your own. */
+export interface MealPlanItem {
+  id: string;
+  /** YYYY-MM-DD, the plan's own day (not a moment in time). */
+  plan_date: string;
+  meal_slot: MealSlot;
+  post: Post | null;
+  post_id: string | null;
+  title: string | null;
+  /** A recipe of your own (or a family member's) that this meal carries. */
+  recipe: MyRecipe | null;
+  added_by: User | null;
+  /** 'pending' waits for the family admin. Personal plans are always 'in'. */
+  status: 'in' | 'pending';
+  /** Family plans: how members voted, and your own vote (null = none). */
+  yes: number;
+  no: number;
+  my_vote: boolean | null;
+  in_family: boolean;
+}
+
+/** What's been done with one grocery list item this week (0046). */
+export interface GroceryMark {
+  /** The ingredient, lower case and singular ("ground beef"). */
+  item_key: string;
+  /** Added by hand rather than from a recipe; label is how it was written. */
+  custom: boolean;
+  label: string | null;
+  /** Already at home. */
+  have: boolean;
+  /** In the cart. */
+  got: boolean;
+}
+
+export type FamilyInviteResult = 'ok' | 'not_found' | 'self' | 'already' | 'full';

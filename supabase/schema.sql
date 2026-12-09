@@ -818,7 +818,8 @@ create table if not exists public.notifications (
   actor_id uuid not null references public.users (id) on delete cascade,
   type text not null constraint notifications_type_allowed
     check (type in ('like', 'comment', 'repost', 'share', 'tag',
-                    'follow', 'follow_back', 'comment_like', 'reply')),
+                    'follow', 'follow_back', 'comment_like', 'reply',
+                    'plan_add', 'plan_request', 'plan_approved')),
   post_id uuid references public.posts (id) on delete cascade,
   comment_id uuid references public.comments (id) on delete cascade,
   read_at timestamptz,
@@ -843,7 +844,8 @@ alter table public.notifications drop constraint if exists notifications_type_al
 alter table public.notifications
   add constraint notifications_type_allowed check (
     type in ('like', 'comment', 'repost', 'share', 'tag',
-             'follow', 'follow_back', 'comment_like', 'reply')
+             'follow', 'follow_back', 'comment_like', 'reply',
+             'plan_add', 'plan_request', 'plan_approved')
   );
 alter table public.notifications add column if not exists pushed_at timestamptz;
 
@@ -3290,6 +3292,893 @@ $$;
 revoke all on function public.get_post_preview(uuid) from public;
 grant execute on function public.get_post_preview(uuid) to anon, authenticated;
 
+
+-- ===================================================== meal plans (0043)
+-- Week meal plans, personal or shared by a family; the family admin approves
+-- what others add. Hidden in the app for now (MEAL_PLANS_ENABLED).
+-- 1. Tables ------------------------------------------------------------------------------------
+create table if not exists public.families (
+  id uuid primary key default gen_random_uuid(),
+  name text not null constraint families_name_ok check (
+    char_length(btrim(name)) between 1 and 40 and public.plain_text_ok(name, false)
+  ),
+  admin_id uuid not null references public.users (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.family_members (
+  family_id uuid not null references public.families (id) on delete cascade,
+  user_id uuid not null references public.users (id) on delete cascade,
+  status text not null default 'invited'
+    constraint family_members_status_known check (status in ('invited', 'active')),
+  invited_by uuid references public.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  primary key (family_id, user_id)
+);
+-- One family at a time.
+create unique index if not exists family_members_one_family_idx
+  on public.family_members (user_id) where status = 'active';
+create index if not exists family_members_user_idx on public.family_members (user_id);
+
+create table if not exists public.meal_plan_items (
+  id uuid primary key default gen_random_uuid(),
+  -- Exactly one of these: your own plan, or your family's.
+  user_id uuid references public.users (id) on delete cascade,
+  family_id uuid references public.families (id) on delete cascade,
+  plan_date date not null,
+  meal_slot meal_slot not null,
+  post_id uuid references public.posts (id) on delete cascade,
+  title text constraint meal_plan_items_title_ok check (
+    title is null or (char_length(btrim(title)) between 1 and 80 and public.plain_text_ok(title, false))
+  ),
+  added_by uuid references public.users (id) on delete set null,
+  status text not null default 'in'
+    constraint meal_plan_items_status_known check (status in ('in', 'pending')),
+  decided_by uuid references public.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  constraint meal_plan_items_one_plan check ((user_id is null) <> (family_id is null)),
+  constraint meal_plan_items_has_meal check (post_id is not null or title is not null)
+);
+create index if not exists meal_plan_items_user_date_idx on public.meal_plan_items (user_id, plan_date)
+  where user_id is not null;
+create index if not exists meal_plan_items_family_date_idx on public.meal_plan_items (family_id, plan_date)
+  where family_id is not null;
+create index if not exists meal_plan_items_post_idx on public.meal_plan_items (post_id)
+  where post_id is not null;
+
+create table if not exists public.meal_plan_votes (
+  item_id uuid not null references public.meal_plan_items (id) on delete cascade,
+  user_id uuid not null references public.users (id) on delete cascade,
+  approve boolean not null,
+  created_at timestamptz not null default now(),
+  primary key (item_id, user_id)
+);
+create index if not exists meal_plan_votes_user_idx on public.meal_plan_votes (user_id);
+
+alter table public.families enable row level security;
+alter table public.family_members enable row level security;
+alter table public.meal_plan_items enable row level security;
+alter table public.meal_plan_votes enable row level security;
+revoke all on public.families, public.family_members, public.meal_plan_items, public.meal_plan_votes
+  from anon, authenticated;
+grant select on public.families, public.family_members, public.meal_plan_items, public.meal_plan_votes
+  to authenticated;
+
+-- 2. Who's in which family (definer helpers, so policies don't recurse) -------------------------
+create or replace function public.my_family_id()
+returns uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select m.family_id from public.family_members m
+  where m.user_id = auth.uid() and m.status = 'active'
+  limit 1;
+$$;
+revoke all on function public.my_family_id() from public, anon;
+grant execute on function public.my_family_id() to authenticated;
+
+-- 3. Read rules --------------------------------------------------------------------------------
+-- A family: its members, and anyone it has invited (so they can see who's asking).
+drop policy if exists "families visible to members and invitees" on public.families;
+create policy "families visible to members and invitees" on public.families
+  for select to authenticated using (
+    id = public.my_family_id()
+    or exists (select 1 from public.family_members m where m.family_id = id and m.user_id = auth.uid())
+  );
+
+-- Membership: everyone in your family (and its invites); your own invites.
+drop policy if exists "family members visible to the family" on public.family_members;
+create policy "family members visible to the family" on public.family_members
+  for select to authenticated using (
+    family_id = public.my_family_id() or user_id = auth.uid()
+  );
+
+-- Plan items: your own plan, and your family's.
+drop policy if exists "plan items visible to their plan" on public.meal_plan_items;
+create policy "plan items visible to their plan" on public.meal_plan_items
+  for select to authenticated using (
+    user_id = auth.uid() or (family_id is not null and family_id = public.my_family_id())
+  );
+
+-- Votes: wherever the item is visible (the subquery runs under the policy above).
+drop policy if exists "plan votes visible with their item" on public.meal_plan_votes;
+create policy "plan votes visible with their item" on public.meal_plan_votes
+  for select to authenticated using (
+    exists (select 1 from public.meal_plan_items i where i.id = item_id)
+  );
+
+-- 4. Families ----------------------------------------------------------------------------------
+create or replace function public.create_family(family_name text)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if public.my_family_id() is not null then
+    raise exception 'You''re already in a family. Leave it first.';
+  end if;
+  if (select count(*) from public.families where admin_id = me) >= 3 then
+    raise exception 'Too many families. Delete one first.';
+  end if;
+  insert into public.families (name, admin_id) values (btrim(family_name), me) returning id into fid;
+  insert into public.family_members (family_id, user_id, status, invited_by) values (fid, me, 'active', me);
+  return fid;
+end;
+$$;
+
+-- 'ok', 'not_found' (no such handle, or a block between you), 'self',
+-- 'already' (in your family or already invited), 'full'.
+create or replace function public.invite_to_family(invitee_handle text)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  who uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if fid is null or not exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'Only the family admin can invite people.';
+  end if;
+  select u.id into who from public.users u
+  where lower(u.handle) = lower(btrim(invitee_handle, ' @'));
+  if who is null or public.is_blocked_pair(me, who) then return 'not_found'; end if;
+  if who = me then return 'self'; end if;
+  if exists (select 1 from public.family_members m where m.family_id = fid and m.user_id = who) then
+    return 'already';
+  end if;
+  if (select count(*) from public.family_members m where m.family_id = fid) >= 12 then
+    return 'full';
+  end if;
+  insert into public.family_members (family_id, user_id, status, invited_by) values (fid, who, 'invited', me);
+  return 'ok';
+end;
+$$;
+
+create or replace function public.respond_family_invite(target_family uuid, accept boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if not exists (
+    select 1 from public.family_members m
+    where m.family_id = target_family and m.user_id = me and m.status = 'invited'
+  ) then
+    raise exception 'That invite isn''t there anymore.';
+  end if;
+  if not accept then
+    delete from public.family_members where family_id = target_family and user_id = me;
+    return;
+  end if;
+  if public.my_family_id() is not null then
+    raise exception 'Leave your family before joining another.';
+  end if;
+  update public.family_members set status = 'active'
+  where family_id = target_family and user_id = me;
+end;
+$$;
+
+-- Leave your family. The admin can't leave it with people in it; they remove
+-- people or delete the family.
+create or replace function public.leave_family()
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if fid is null then return; end if;
+  if exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'You''re the admin. Delete the family instead.';
+  end if;
+  delete from public.meal_plan_votes v using public.meal_plan_items i
+  where v.item_id = i.id and i.family_id = fid and v.user_id = me;
+  delete from public.family_members where family_id = fid and user_id = me;
+end;
+$$;
+
+-- Admin only: take someone out of the family, or withdraw an invite.
+create or replace function public.remove_family_member(member uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if fid is null or not exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'Only the family admin can remove people.';
+  end if;
+  if member = me then raise exception 'You''re the admin. Delete the family instead.'; end if;
+  delete from public.meal_plan_votes v using public.meal_plan_items i
+  where v.item_id = i.id and i.family_id = fid and v.user_id = member;
+  delete from public.family_members where family_id = fid and user_id = member;
+end;
+$$;
+
+-- Admin only: the family and its plan are gone; everyone is back on their own plan.
+create or replace function public.delete_family()
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if fid is null or not exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'Only the family admin can delete the family.';
+  end if;
+  delete from public.families where id = fid;
+end;
+$$;
+
+-- 5. The plan ----------------------------------------------------------------------------------
+-- Add a meal: a post (that you can see) or a name. Goes on your family's plan
+-- if you're in one, otherwise your own. Pending if you're a family member who
+-- isn't the admin.
+create or replace function public.add_plan_item(
+  on_date date,
+  slot text,
+  plan_post uuid default null,
+  meal_title text default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  is_admin boolean := false;
+  t text := nullif(btrim(coalesce(meal_title, '')), '');
+  item uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if slot is null or slot not in ('breakfast', 'lunch', 'dinner', 'snack') then
+    raise exception 'Pick breakfast, lunch, dinner or a snack.';
+  end if;
+  if on_date is null or on_date < current_date - 31 or on_date > current_date + 366 then
+    raise exception 'Pick a day within the next year.';
+  end if;
+  if plan_post is null and t is null then raise exception 'Pick a meal to add.'; end if;
+  if plan_post is not null and not exists (
+    select 1 from public.posts p where p.id = plan_post and not public.is_blocked_pair(me, p.user_id)
+  ) then
+    raise exception 'That post isn''t available.';
+  end if;
+  if fid is not null then
+    is_admin := exists (select 1 from public.families f where f.id = fid and f.admin_id = me);
+    if (select count(*) from public.meal_plan_items i
+        where i.family_id = fid and i.plan_date = on_date and i.meal_slot = slot::public.meal_slot) >= 8 then
+      raise exception 'That meal is full. Remove something first.';
+    end if;
+    insert into public.meal_plan_items (family_id, plan_date, meal_slot, post_id, title, added_by, status, decided_by)
+    values (fid, on_date, slot::public.meal_slot, plan_post, t, me,
+            case when is_admin then 'in' else 'pending' end,
+            case when is_admin then me else null end)
+    returning id into item;
+  else
+    if (select count(*) from public.meal_plan_items i
+        where i.user_id = me and i.plan_date = on_date and i.meal_slot = slot::public.meal_slot) >= 8 then
+      raise exception 'That meal is full. Remove something first.';
+    end if;
+    insert into public.meal_plan_items (user_id, plan_date, meal_slot, post_id, title, added_by, status, decided_by)
+    values (me, on_date, slot::public.meal_slot, plan_post, t, me, 'in', me)
+    returning id into item;
+  end if;
+  return item;
+end;
+$$;
+
+-- Take a meal off: anything on your own plan; on a family plan, the admin can
+-- remove anything and a member can take back their own pending meal.
+create or replace function public.remove_plan_item(item uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  it public.meal_plan_items;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  select * into it from public.meal_plan_items where id = item;
+  if not found then return; end if;
+  if it.user_id = me
+     or (it.family_id is not null and it.family_id = public.my_family_id() and (
+           exists (select 1 from public.families f where f.id = it.family_id and f.admin_id = me)
+           or (it.added_by = me and it.status = 'pending')))
+  then
+    delete from public.meal_plan_items where id = item;
+  else
+    raise exception 'You can''t remove that meal.';
+  end if;
+end;
+$$;
+
+-- Admin only: keep a meal (approve it, or keep it over a no) or drop it.
+create or replace function public.decide_plan_item(item uuid, keep boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  select i.family_id into fid from public.meal_plan_items i where i.id = item;
+  if fid is null or fid is distinct from public.my_family_id()
+     or not exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'Only the family admin can decide.';
+  end if;
+  if keep then
+    update public.meal_plan_items set status = 'in', decided_by = me where id = item;
+    -- The no votes were heard and overruled; the meal starts clean.
+    delete from public.meal_plan_votes where item_id = item;
+  else
+    delete from public.meal_plan_items where id = item;
+  end if;
+end;
+$$;
+
+-- Family members (not the admin, who decides instead) say yes or no to a meal.
+-- Voting the same way twice is fine; null clears your vote.
+create or replace function public.vote_plan_item(item uuid, approve boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  select i.family_id into fid from public.meal_plan_items i where i.id = item;
+  if fid is null or fid is distinct from public.my_family_id() then
+    raise exception 'That meal isn''t on your family''s plan.';
+  end if;
+  if exists (select 1 from public.families f where f.id = fid and f.admin_id = me) then
+    raise exception 'You''re the admin: keep it or drop it instead.';
+  end if;
+  if approve is null then
+    delete from public.meal_plan_votes where item_id = item and user_id = me;
+  else
+    insert into public.meal_plan_votes (item_id, user_id, approve) values (item, me, approve)
+    on conflict (item_id, user_id) do update set approve = excluded.approve, created_at = now();
+  end if;
+end;
+$$;
+
+do $$
+declare
+  f text;
+begin
+  foreach f in array array[
+    'create_family(text)', 'invite_to_family(text)', 'respond_family_invite(uuid, boolean)',
+    'leave_family()', 'remove_family_member(uuid)', 'delete_family()',
+    'add_plan_item(date, text, uuid, text)', 'remove_plan_item(uuid)',
+    'decide_plan_item(uuid, boolean)', 'vote_plan_item(uuid, boolean)'
+  ] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end
+$$;
+
+-- 6. Rate limits (same meter as everything else people create) ---------------------------------
+do $$
+declare
+  r record;
+begin
+  for r in
+    select * from (values
+      ('families',        'family',        5,   '1 day'),
+      ('family_members',  'family_invite', 30,  '1 hour'),
+      ('meal_plan_items', 'plan_item',     200, '1 hour'),
+      ('meal_plan_votes', 'plan_vote',     300, '1 hour')
+    ) v(tbl, act, n, win)
+  loop
+    execute format('drop trigger if exists %I on public.%I', r.tbl || '_limit_rate', r.tbl);
+    execute format(
+      'create trigger %I before insert on public.%I for each row execute function public.limit_rate(%L, %L, %L)',
+      r.tbl || '_limit_rate', r.tbl, r.act, r.n::text, r.win);
+  end loop;
+end
+$$;
+
+
+-- ============================================ meal plan notifications (0044)
+-- See migrations/0044_meal_plan_notifications.sql.
+alter table public.notifications drop constraint if exists notifications_type_allowed;
+alter table public.notifications
+  add constraint notifications_type_allowed check (
+    type in ('like', 'comment', 'repost', 'share', 'tag',
+             'follow', 'follow_back', 'comment_like', 'reply',
+             'plan_add', 'plan_request', 'plan_approved')
+  ) not valid;
+do $$
+begin
+  alter table public.notifications validate constraint notifications_type_allowed;
+exception when check_violation then
+  raise warning 'Rule "notifications_type_allowed" holds for new rows; some older rows don''t meet it.';
+end
+$$;
+
+alter table public.notifications
+  add column if not exists plan_item_id uuid references public.meal_plan_items (id) on delete cascade;
+alter table public.notifications add column if not exists detail text;
+alter table public.notifications drop constraint if exists notifications_detail_len;
+alter table public.notifications
+  add constraint notifications_detail_len check (detail is null or char_length(detail) <= 160) not valid;
+do $$
+begin
+  alter table public.notifications validate constraint notifications_detail_len;
+exception when check_violation then
+  raise warning 'Rule "notifications_detail_len" holds for new rows; some older rows don''t meet it.';
+end
+$$;
+create index if not exists notifications_plan_item_idx
+  on public.notifications (plan_item_id) where plan_item_id is not null;
+
+-- "Pot roast for Wednesday dinner": the recipe's title, else the first line
+-- of the post, else the typed name; then the day and the meal.
+create or replace function public.plan_item_label(item uuid)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select left(coalesce(
+           nullif(btrim((select r.title from public.recipes r where r.post_id = i.post_id limit 1)), ''),
+           nullif(btrim(split_part((select p.blurb from public.posts p where p.id = i.post_id), E'\n', 1)), ''),
+           nullif(btrim(i.title), ''),
+           'A meal'), 90)
+         || ' for ' || to_char(i.plan_date, 'FMDay') || ' ' || i.meal_slot::text
+  from public.meal_plan_items i
+  where i.id = item;
+$$;
+revoke all on function public.plan_item_label(uuid) from public, anon, authenticated;
+
+-- Someone added a meal to a family plan: tell everyone else in the family.
+create or replace function public.notify_plan_item_added()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  label text;
+begin
+  if new.family_id is null or new.added_by is null then
+    return new;
+  end if;
+  label := public.plan_item_label(new.id);
+  insert into public.notifications (user_id, actor_id, type, post_id, plan_item_id, detail)
+  select m.user_id, new.added_by,
+         case when new.status = 'pending' then 'plan_request' else 'plan_add' end,
+         new.post_id, new.id, label
+  from public.family_members m
+  where m.family_id = new.family_id
+    and m.status = 'active'
+    and m.user_id <> new.added_by
+    and not public.is_blocked_pair(m.user_id, new.added_by)
+  on conflict do nothing;
+  return new;
+end;
+$$;
+revoke all on function public.notify_plan_item_added() from public, anon, authenticated;
+drop trigger if exists meal_plan_items_notify_added on public.meal_plan_items;
+create trigger meal_plan_items_notify_added after insert on public.meal_plan_items
+  for each row execute function public.notify_plan_item_added();
+
+-- The admin approved a meal someone asked for: tell them.
+create or replace function public.notify_plan_item_approved()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if old.status = 'pending' and new.status = 'in'
+     and new.family_id is not null
+     and new.added_by is not null and new.decided_by is not null
+     and new.added_by <> new.decided_by
+     and not public.is_blocked_pair(new.added_by, new.decided_by) then
+    insert into public.notifications (user_id, actor_id, type, post_id, plan_item_id, detail)
+    values (new.added_by, new.decided_by, 'plan_approved', new.post_id, new.id,
+            public.plan_item_label(new.id))
+    on conflict do nothing;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.notify_plan_item_approved() from public, anon, authenticated;
+drop trigger if exists meal_plan_items_notify_approved on public.meal_plan_items;
+create trigger meal_plan_items_notify_approved after update of status on public.meal_plan_items
+  for each row execute function public.notify_plan_item_approved();
+
+-- ======================================================== my recipes (0045)
+-- See migrations/0045_my_recipes.sql.
+create table if not exists public.my_recipes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references public.users (id) on delete cascade,
+  title text not null constraint my_recipes_title_ok check (
+    char_length(btrim(title)) between 1 and 120 and public.plain_text_ok(title, false)
+  ),
+  ingredients jsonb not null default '[]'::jsonb constraint my_recipes_ingredients_ok check (
+    jsonb_typeof(ingredients) = 'array'
+    and jsonb_array_length(ingredients) <= 50
+    and pg_column_size(ingredients) <= 16384
+    and public.recipe_ingredients_ok(ingredients)
+  ),
+  steps jsonb not null default '[]'::jsonb constraint my_recipes_steps_ok check (
+    jsonb_typeof(steps) = 'array'
+    and jsonb_array_length(steps) <= 50
+    and pg_column_size(steps) <= 16384
+    and public.recipe_steps_ok(steps)
+  ),
+  cook_time_minutes integer constraint my_recipes_cook_time_range
+    check (cook_time_minutes is null or cook_time_minutes between 0 and 6000),
+  ai_generated boolean not null default false,
+  user_edited boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists my_recipes_user_idx on public.my_recipes (user_id, updated_at desc);
+
+alter table public.meal_plan_items
+  add column if not exists recipe_id uuid references public.my_recipes (id) on delete set null;
+create index if not exists meal_plan_items_recipe_idx on public.meal_plan_items (recipe_id)
+  where recipe_id is not null;
+
+alter table public.my_recipes enable row level security;
+revoke all on public.my_recipes from anon, authenticated;
+grant select, delete on public.my_recipes to authenticated;
+grant insert (title, ingredients, steps, cook_time_minutes, ai_generated, user_edited)
+  on public.my_recipes to authenticated;
+grant update (title, ingredients, steps, cook_time_minutes, user_edited, updated_at)
+  on public.my_recipes to authenticated;
+
+drop policy if exists "my recipes readable by me and my family's plan" on public.my_recipes;
+create policy "my recipes readable by me and my family's plan" on public.my_recipes
+  for select to authenticated using (
+    user_id = auth.uid()
+    or exists (
+      select 1 from public.meal_plan_items i
+      where i.recipe_id = my_recipes.id
+        and i.family_id is not null
+        and i.family_id = public.my_family_id()
+    )
+  );
+drop policy if exists "my recipes: add my own" on public.my_recipes;
+create policy "my recipes: add my own" on public.my_recipes
+  for insert to authenticated with check (user_id = auth.uid());
+drop policy if exists "my recipes: change my own" on public.my_recipes;
+create policy "my recipes: change my own" on public.my_recipes
+  for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+drop policy if exists "my recipes: delete my own" on public.my_recipes;
+create policy "my recipes: delete my own" on public.my_recipes
+  for delete to authenticated using (user_id = auth.uid());
+
+-- At most 300 each: plenty for a home cook, not a place to dump data.
+create or replace function public.my_recipes_cap()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select count(*) from public.my_recipes r where r.user_id = new.user_id) >= 300 then
+    raise exception 'You have 300 recipes saved. Delete one first.';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.my_recipes_cap() from public, anon, authenticated;
+drop trigger if exists my_recipes_cap on public.my_recipes;
+create trigger my_recipes_cap before insert on public.my_recipes
+  for each row execute function public.my_recipes_cap();
+
+drop trigger if exists my_recipes_limit_rate on public.my_recipes;
+create trigger my_recipes_limit_rate before insert on public.my_recipes
+  for each row execute function public.limit_rate('my_recipe', '60', '1 hour');
+
+-- add_plan_item, now with an optional recipe of your own.
+drop function if exists public.add_plan_item(date, text, uuid, text);
+create or replace function public.add_plan_item(
+  on_date date,
+  slot text,
+  plan_post uuid default null,
+  meal_title text default null,
+  plan_recipe uuid default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  is_admin boolean := false;
+  t text := nullif(btrim(coalesce(meal_title, '')), '');
+  rt text;
+  item uuid;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if slot is null or slot not in ('breakfast', 'lunch', 'dinner', 'snack') then
+    raise exception 'Pick breakfast, lunch, dinner or a snack.';
+  end if;
+  if on_date is null or on_date < current_date - 31 or on_date > current_date + 366 then
+    raise exception 'Pick a day within the next year.';
+  end if;
+  if plan_recipe is not null then
+    select r.title into rt from public.my_recipes r where r.id = plan_recipe and r.user_id = me;
+    if rt is null then raise exception 'That recipe isn''t yours.'; end if;
+    t := coalesce(t, left(btrim(rt), 80));
+  end if;
+  if plan_post is null and t is null then raise exception 'Pick a meal to add.'; end if;
+  if plan_post is not null and not exists (
+    select 1 from public.posts p where p.id = plan_post and not public.is_blocked_pair(me, p.user_id)
+  ) then
+    raise exception 'That post isn''t available.';
+  end if;
+  if fid is not null then
+    is_admin := exists (select 1 from public.families f where f.id = fid and f.admin_id = me);
+    if (select count(*) from public.meal_plan_items i
+        where i.family_id = fid and i.plan_date = on_date and i.meal_slot = slot::public.meal_slot) >= 8 then
+      raise exception 'That meal is full. Remove something first.';
+    end if;
+    insert into public.meal_plan_items (family_id, plan_date, meal_slot, post_id, title, recipe_id, added_by, status, decided_by)
+    values (fid, on_date, slot::public.meal_slot, plan_post, t, plan_recipe, me,
+            case when is_admin then 'in' else 'pending' end,
+            case when is_admin then me else null end)
+    returning id into item;
+  else
+    if (select count(*) from public.meal_plan_items i
+        where i.user_id = me and i.plan_date = on_date and i.meal_slot = slot::public.meal_slot) >= 8 then
+      raise exception 'That meal is full. Remove something first.';
+    end if;
+    insert into public.meal_plan_items (user_id, plan_date, meal_slot, post_id, title, recipe_id, added_by, status, decided_by)
+    values (me, on_date, slot::public.meal_slot, plan_post, t, plan_recipe, me, 'in', me)
+    returning id into item;
+  end if;
+  return item;
+end;
+$$;
+revoke all on function public.add_plan_item(date, text, uuid, text, uuid) from public, anon;
+grant execute on function public.add_plan_item(date, text, uuid, text, uuid) to authenticated;
+
+-- ====================================================== grocery list (0046)
+-- See migrations/0046_grocery_list.sql.
+create table if not exists public.grocery_items (
+  id uuid primary key default gen_random_uuid(),
+  -- Exactly one of these: your own list, or your family's.
+  user_id uuid references public.users (id) on delete cascade,
+  family_id uuid references public.families (id) on delete cascade,
+  -- The Monday the week starts on.
+  week_start date not null,
+  -- Which item: the ingredient's name, lower case ("ground beef").
+  item_key text not null constraint grocery_items_key_ok check (
+    char_length(item_key) between 1 and 80 and public.plain_text_ok(item_key, false)
+  ),
+  -- Something added by hand, and how it was written.
+  custom boolean not null default false,
+  label text constraint grocery_items_label_ok check (
+    label is null or (char_length(btrim(label)) between 1 and 80 and public.plain_text_ok(label, false))
+  ),
+  have boolean not null default false,
+  got boolean not null default false,
+  updated_by uuid references public.users (id) on delete set null,
+  updated_at timestamptz not null default now(),
+  constraint grocery_items_one_list check ((user_id is null) <> (family_id is null))
+);
+create unique index if not exists grocery_items_one_per_item
+  on public.grocery_items (coalesce(family_id, user_id), week_start, item_key);
+create index if not exists grocery_items_family_idx on public.grocery_items (family_id, week_start)
+  where family_id is not null;
+create index if not exists grocery_items_user_idx on public.grocery_items (user_id, week_start)
+  where user_id is not null;
+
+alter table public.grocery_items enable row level security;
+revoke all on public.grocery_items from anon, authenticated;
+grant select on public.grocery_items to authenticated;
+drop policy if exists "grocery list visible to its plan" on public.grocery_items;
+create policy "grocery list visible to its plan" on public.grocery_items
+  for select to authenticated using (
+    (user_id = auth.uid() and public.my_family_id() is null)
+    or (family_id is not null and family_id = public.my_family_id())
+  );
+
+-- Tick or untick an item (have it at home / got it at the store). Creates
+-- the row the first time.
+create or replace function public.set_grocery_item(week date, item text, has_it boolean, got_it boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  wk date := date_trunc('week', week)::date;
+  k text := lower(btrim(coalesce(item, '')));
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if week is null or week < current_date - 62 or week > current_date + 400 then
+    raise exception 'Pick a week within the next year.';
+  end if;
+  if char_length(k) not between 1 and 80 then raise exception 'Pick an item.'; end if;
+  if (select count(*) from public.grocery_items g
+      where coalesce(g.family_id, g.user_id) = coalesce(fid, me) and g.week_start = wk) >= 300
+     and not exists (select 1 from public.grocery_items g
+      where coalesce(g.family_id, g.user_id) = coalesce(fid, me) and g.week_start = wk and g.item_key = k) then
+    raise exception 'That list is full.';
+  end if;
+  insert into public.grocery_items (user_id, family_id, week_start, item_key, have, got, updated_by)
+  values (case when fid is null then me end, fid, wk, k, coalesce(has_it, false), coalesce(got_it, false), me)
+  on conflict (coalesce(family_id, user_id), week_start, item_key) do update
+    set have = coalesce(has_it, false), got = coalesce(got_it, false),
+        updated_by = me, updated_at = now();
+end;
+$$;
+
+-- Add something the recipes don't cover.
+create or replace function public.add_grocery_item(week date, item_label text)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  wk date := date_trunc('week', week)::date;
+  l text := btrim(coalesce(item_label, ''));
+  k text := lower(btrim(coalesce(item_label, '')));
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  if week is null or week < current_date - 62 or week > current_date + 400 then
+    raise exception 'Pick a week within the next year.';
+  end if;
+  if char_length(l) not between 1 and 80 then raise exception 'Type what to add.'; end if;
+  if (select count(*) from public.grocery_items g
+      where coalesce(g.family_id, g.user_id) = coalesce(fid, me) and g.week_start = wk) >= 300 then
+    raise exception 'That list is full.';
+  end if;
+  insert into public.grocery_items (user_id, family_id, week_start, item_key, custom, label, updated_by)
+  values (case when fid is null then me end, fid, wk, k, true, l, me)
+  on conflict (coalesce(family_id, user_id), week_start, item_key) do update
+    set custom = true, label = excluded.label, updated_by = me, updated_at = now();
+  return k;
+end;
+$$;
+
+-- Take an item off: one added by hand goes; a ticked recipe item goes back
+-- to unticked.
+create or replace function public.remove_grocery_item(week date, item text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  delete from public.grocery_items g
+  where coalesce(g.family_id, g.user_id) = coalesce(fid, me)
+    and g.week_start = date_trunc('week', week)::date
+    and g.item_key = lower(btrim(coalesce(item, '')));
+end;
+$$;
+
+do $$
+declare
+  f text;
+begin
+  foreach f in array array[
+    'set_grocery_item(date, text, boolean, boolean)',
+    'add_grocery_item(date, text)',
+    'remove_grocery_item(date, text)'
+  ] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end
+$$;
+
+drop trigger if exists grocery_items_limit_rate on public.grocery_items;
+create trigger grocery_items_limit_rate before insert on public.grocery_items
+  for each row execute function public.limit_rate('grocery_item', '400', '1 hour');
+
+-- ============================================ a planned meal's recipe (0047)
+-- See migrations/0047_plan_item_recipe.sql.
+create or replace function public.set_plan_item_recipe(item uuid, plan_recipe uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  fid uuid := public.my_family_id();
+  it record;
+begin
+  if me is null then raise exception 'Not authenticated'; end if;
+  select i.user_id, i.family_id, i.added_by into it from public.meal_plan_items i where i.id = item;
+  -- coalesce: a family meal has no user_id, and a NULL here must mean no.
+  if not found or not coalesce(
+    it.user_id = me
+    or (it.family_id is not null and it.family_id = fid and (
+      coalesce(it.added_by = me, false)
+      or exists (select 1 from public.families f where f.id = fid and f.admin_id = me)
+    )),
+    false
+  ) then
+    raise exception 'You can''t change that meal.';
+  end if;
+  if plan_recipe is not null
+     and not exists (select 1 from public.my_recipes r where r.id = plan_recipe and r.user_id = me) then
+    raise exception 'That recipe isn''t yours.';
+  end if;
+  update public.meal_plan_items set recipe_id = plan_recipe where id = item;
+end;
+$$;
+revoke all on function public.set_plan_item_recipe(uuid, uuid) from public, anon;
+grant execute on function public.set_plan_item_recipe(uuid, uuid) to authenticated;
 
 -- ============================================== validate the rules (0038)
 -- Rules added NOT VALID above apply to new rows at once; this checks them

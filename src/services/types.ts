@@ -4,6 +4,13 @@ import {
   Comment,
   SignUpResult,
   FeedbackKind,
+  FamilyInviteResult,
+  FamilyState,
+  GroceryMark,
+  MealPlanItem,
+  MyRecipe,
+  MyRecipeInput,
+  MealSlot,
   Conversation,
   DiscoverPerson,
   Message,
@@ -316,6 +323,54 @@ export interface DataService {
    * follow; 'everyone' is the whole app.
    */
   getLeaderboard(scope: LeaderboardScope): Promise<LeaderboardEntry[]>;
+
+  // meal plans and families (behind MEAL_PLANS_ENABLED). Your plan is your
+  // own until you join a family; then it's the family's shared plan.
+  /** Meals planned between two days (YYYY-MM-DD, inclusive), on the plan you're on. */
+  getMealPlan(from: string, to: string): Promise<MealPlanItem[]>;
+  /**
+   * Put a post or a named meal on a day. Goes straight in on a personal plan
+   * or when the family admin adds it; anyone else's waits for the admin.
+   */
+  addPlanItem(input: {
+    date: string;
+    slot: MealSlot;
+    postId?: string;
+    title?: string;
+    /** One of your own recipes to go with it. */
+    recipeId?: string;
+  }): Promise<void>;
+  /**
+   * Give a planned meal one of your recipes (or take it off with null). Your
+   * own plan, or on a family plan the admin or whoever added the meal.
+   */
+  setPlanItemRecipe(itemId: string, recipeId: string | null): Promise<void>;
+  /** Your saved recipes, most recently changed first. */
+  getMyRecipes(): Promise<MyRecipe[]>;
+  /** Save a new recipe (no id) or change one of yours. */
+  saveMyRecipe(input: MyRecipeInput): Promise<MyRecipe>;
+  deleteMyRecipe(id: string): Promise<void>;
+  removePlanItem(itemId: string): Promise<void>;
+  /** Family admin only: keep a meal (even one members voted down) or drop it. */
+  decidePlanItem(itemId: string, keep: boolean): Promise<void>;
+  /** Family members (not the admin): yes, no, or null to take your vote back. */
+  votePlanItem(itemId: string, approve: boolean | null): Promise<void>;
+  // grocery list: worked out from the week's plan; this is what's been ticked
+  /** What's ticked or added on the list for the week starting on this Monday. */
+  getGroceryMarks(weekStart: string): Promise<GroceryMark[]>;
+  /** Tick or untick an item: already have it, or got it at the store. */
+  setGroceryItem(weekStart: string, key: string, have: boolean, got: boolean): Promise<void>;
+  /** Add something the recipes don't cover. Returns its key. */
+  addGroceryItem(weekStart: string, label: string): Promise<string>;
+  /** Take an item off (or reset a recipe item's ticks). */
+  removeGroceryItem(weekStart: string, key: string): Promise<void>;
+  getFamily(): Promise<FamilyState>;
+  createFamily(name: string): Promise<void>;
+  inviteToFamily(handle: string): Promise<FamilyInviteResult>;
+  respondFamilyInvite(familyId: string, accept: boolean): Promise<void>;
+  leaveFamily(): Promise<void>;
+  removeFamilyMember(userId: string): Promise<void>;
+  deleteFamily(): Promise<void>;
 
   // settings
   getNotificationPrefs(): Promise<NotificationPrefs>;

@@ -89,6 +89,15 @@ export const PASSWORD_RESET_URL = `${APP_LINK_BASE}/auth/reset`;
 export const LOCATION_TAGGING_ENABLED: boolean = false;
 
 /**
+ * Meal plans, families, your own recipes and the grocery list (migrations
+ * 0043 to 0047). On for everyone. To hide it all again (the Home buttons, the
+ * menu rows, "Add to meal plan" and the grocery prompts), build with
+ * EXPO_PUBLIC_MEAL_PLANS=0. The database needs 0043 to 0047
+ * (supabase/upgrade_all.sql has them all).
+ */
+export const MEAL_PLANS_ENABLED: boolean = process.env.EXPO_PUBLIC_MEAL_PLANS !== '0';
+
+/**
  * AI recipe formatting model + prompt live here so cost/quality tuning is
  * one edit (CLAUDE.md: "Keep prompts and model choice in one config module").
  * The real call happens server-side in the Supabase Edge Function

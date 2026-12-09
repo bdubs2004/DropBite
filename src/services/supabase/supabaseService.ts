@@ -12,6 +12,14 @@ import {
   NewPostInput,
   NotificationPrefs,
   Post,
+  Family,
+  FamilyInviteResult,
+  FamilyState,
+  GroceryMark,
+  MealPlanItem,
+  MyRecipe,
+  MyRecipeInput,
+  MealSlot,
   ReportReason,
   Streak,
   User,
@@ -21,6 +29,7 @@ import { appVersion, platformName } from '../../lib/appInfo';
 import { cleanHandle, unreservedBase } from '../../lib/handle';
 import { clamp, clampOrNull, LIMITS } from '../../lib/limits';
 import { cleanRecipe } from '../../lib/recipeData';
+import { cleanMyRecipe } from '../../lib/myRecipe';
 import { collectionNameProblem, tidyCollectionName } from '../../lib/collectionName';
 import { cleanHashtags } from '../../lib/hashtags';
 import { cleanPriceLevel } from '../../lib/price';
@@ -100,6 +109,19 @@ function storagePathFromPublicUrl(url: string | null | undefined): string | null
 }
 
 /**
+ * A meal-plan error as a sentence. A database without migration 0043 answers
+ * with PostgREST's "could not find the table ... in the schema cache" (or
+ * function), which means nothing to a person.
+ */
+function planError(error: { message?: string; code?: string } | null, fallback: string): string {
+  const msg = error?.message ?? '';
+  if (/schema cache|does not exist/i.test(msg) || error?.code === 'PGRST205' || error?.code === 'PGRST202') {
+    return 'Meal plans aren\'t switched on for this account yet';
+  }
+  return msg || fallback;
+}
+
+/**
  * Production backend. Requires the schema in supabase/schema.sql and the
  * storage bucket "photos". See SETUP_GUIDE.md for the full wiring steps.
  */
@@ -135,12 +157,13 @@ export class SupabaseService implements DataService {
     activity: false,
     hashtags: false,
     priceLevel: false,
+    myRecipes: false,
   };
   private capsLoaded: Promise<void> | null = null;
   private loadCaps(): Promise<void> {
     if (!this.capsLoaded) {
       this.capsLoaded = (async () => {
-        const [tags, shares, reactions, leave, photoSize, activity, hashtags, priceLevel] =
+        const [tags, shares, reactions, leave, photoSize, activity, hashtags, priceLevel, myRecipes] =
           await Promise.all([
             this.sb.from('post_tags').select('post_id').limit(1),
             this.sb.from('messages').select('shared_user_id').limit(1),
@@ -150,6 +173,8 @@ export class SupabaseService implements DataService {
             this.sb.from('notifications').select('pushed_at').limit(1),
             this.sb.from('posts').select('hashtags').limit(1),
             this.sb.from('posts').select('price_level').limit(1),
+            // Saved recipes on the meal plan (0045).
+            this.sb.from('my_recipes').select('id').limit(1),
           ]);
         // All of them failing is a network problem, not a schema answer:
         // try again on the next call rather than switching everything off.
@@ -175,6 +200,7 @@ export class SupabaseService implements DataService {
           activity: !activity.error,
           hashtags: !hashtags.error,
           priceLevel: !priceLevel.error,
+          myRecipes: !myRecipes.error,
         };
       })().catch(() => {
         this.capsLoaded = null;
@@ -2136,6 +2162,262 @@ export class SupabaseService implements DataService {
           };
         }),
     );
+  }
+
+  // ------------------------------------------------------- meal plans
+
+  /** Users by id, for the plan's "added by" and the family list. */
+  private async usersById(ids: string[]): Promise<Map<string, User>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (!unique.length) return new Map();
+    const { data } = await this.sb.from('users').select('*').in('id', unique);
+    return new Map((data ?? []).map((u: any) => [u.id, u as User]));
+  }
+
+  private async rpcOrThrow(fn: string, args: Record<string, unknown>, fallback: string): Promise<any> {
+    const { data, error } = await this.sb.rpc(fn, args);
+    // The functions' RAISE messages are already user-facing sentences.
+    if (error) throw new Error(planError(error, fallback));
+    return data;
+  }
+
+  async getMealPlan(from: string, to: string): Promise<MealPlanItem[]> {
+    const meId = await this.myId();
+    // RLS already limits rows to my own plan or my family's. Asking for the
+    // one I'm on keeps a personal plan from showing beside the family's.
+    const familyId = (await this.rpcOrThrow('my_family_id', {}, 'Could not load your plan.')) as string | null;
+    let q = this.sb
+      .from('meal_plan_items')
+      // One FK to posts, so this embed is unambiguous. Three FKs to users
+      // (owner, added_by, decided_by), so people are fetched separately.
+      .select(
+        'id, plan_date, meal_slot, post_id, title, added_by, status, created_at, posts(' +
+          this.POST_SELECT +
+          ')' +
+          // One FK to my_recipes, so this embed is unambiguous (0045).
+          (this.caps.myRecipes ? ', my_recipes(*)' : ''),
+      )
+      .gte('plan_date', from)
+      .lte('plan_date', to)
+      .order('created_at', { ascending: true });
+    q = familyId ? q.eq('family_id', familyId) : q.eq('user_id', meId);
+    const { data, error } = await q;
+    if (error) throw new Error(planError(error, 'Could not load your plan.'));
+    const rows = data ?? [];
+    const ids = rows.map((r: any) => r.id);
+    const [votesRes, people] = await Promise.all([
+      familyId && ids.length
+        ? this.sb.from('meal_plan_votes').select('item_id, user_id, approve').in('item_id', ids)
+        : Promise.resolve({ data: [] as any[] }),
+      this.usersById(rows.map((r: any) => r.added_by)),
+    ]);
+    const votes = (votesRes as any).data ?? [];
+    return rows.map((r: any) => {
+      const mine = votes.find((v: any) => v.item_id === r.id && v.user_id === meId);
+      return {
+        id: r.id,
+        plan_date: r.plan_date,
+        meal_slot: r.meal_slot as MealSlot,
+        post_id: r.post_id,
+        // A post that's gone (or hidden from me) leaves the slot with no post.
+        post: r.posts ? this.hydrateRow(r.posts, meId) : null,
+        title: r.title,
+        recipe: r.my_recipes ? cleanMyRecipe(r.my_recipes) : null,
+        added_by: r.added_by ? people.get(r.added_by) ?? null : null,
+        status: r.status === 'pending' ? 'pending' : 'in',
+        yes: votes.filter((v: any) => v.item_id === r.id && v.approve).length,
+        no: votes.filter((v: any) => v.item_id === r.id && !v.approve).length,
+        my_vote: mine ? Boolean(mine.approve) : null,
+        in_family: Boolean(familyId),
+      };
+    });
+  }
+
+  async addPlanItem(input: {
+    date: string;
+    slot: MealSlot;
+    postId?: string;
+    title?: string;
+    recipeId?: string;
+  }): Promise<void> {
+    await this.rpcOrThrow(
+      'add_plan_item',
+      {
+        on_date: input.date,
+        slot: input.slot,
+        plan_post: input.postId ?? null,
+        meal_title: input.title?.trim() || null,
+        // Only when there is one: a database before 0045 has no such argument.
+        ...(input.recipeId ? { plan_recipe: input.recipeId } : {}),
+      },
+      'Could not add that meal.',
+    );
+    // On a family plan the rest of the family hears about it (0044).
+    this.pingActivity();
+  }
+
+  async setPlanItemRecipe(itemId: string, recipeId: string | null): Promise<void> {
+    await this.rpcOrThrow('set_plan_item_recipe', { item: itemId, plan_recipe: recipeId }, 'Could not save that.');
+  }
+
+  async getMyRecipes(): Promise<MyRecipe[]> {
+    const meId = await this.myId();
+    if (!this.caps.myRecipes) return [];
+    const { data, error } = await this.sb
+      .from('my_recipes')
+      .select('*')
+      .eq('user_id', meId)
+      .order('updated_at', { ascending: false });
+    if (error) throw new Error(planError(error, 'Could not load your recipes.'));
+    return (data ?? []).map(cleanMyRecipe).filter((r): r is MyRecipe => r !== null);
+  }
+
+  async saveMyRecipe(input: MyRecipeInput): Promise<MyRecipe> {
+    await this.myId();
+    const fields = {
+      title: input.title,
+      ingredients: input.ingredients,
+      steps: input.steps,
+      cook_time_minutes: input.cook_time_minutes,
+      user_edited: input.user_edited,
+    };
+    const { data, error } = input.id
+      ? await this.sb
+          .from('my_recipes')
+          .update({ ...fields, updated_at: new Date().toISOString() })
+          .eq('id', input.id)
+          .select('*')
+          .single()
+      : await this.sb
+          .from('my_recipes')
+          .insert({ ...fields, ai_generated: input.ai_generated })
+          .select('*')
+          .single();
+    if (error) throw new Error(planError(error, 'Could not save that recipe.'));
+    const saved = cleanMyRecipe(data);
+    if (!saved) throw new Error('Could not save that recipe.');
+    return saved;
+  }
+
+  async deleteMyRecipe(id: string): Promise<void> {
+    const { error } = await this.sb.from('my_recipes').delete().eq('id', id);
+    if (error) throw new Error(planError(error, 'Could not delete that recipe.'));
+  }
+
+  async removePlanItem(itemId: string): Promise<void> {
+    await this.rpcOrThrow('remove_plan_item', { item: itemId }, 'Could not remove that meal.');
+  }
+
+  async decidePlanItem(itemId: string, keep: boolean): Promise<void> {
+    await this.rpcOrThrow('decide_plan_item', { item: itemId, keep }, 'Could not save that.');
+    // Approving tells whoever asked for it (0044).
+    if (keep) this.pingActivity();
+  }
+
+  async votePlanItem(itemId: string, approve: boolean | null): Promise<void> {
+    await this.rpcOrThrow('vote_plan_item', { item: itemId, approve }, 'Could not save your vote.');
+  }
+
+  async getGroceryMarks(weekStart: string): Promise<GroceryMark[]> {
+    await this.myId();
+    // RLS returns only the list you're on: your family's, or your own.
+    const { data, error } = await this.sb
+      .from('grocery_items')
+      .select('item_key, custom, label, have, got')
+      .eq('week_start', weekStart);
+    if (error) throw new Error(planError(error, 'Could not load the grocery list.'));
+    return (data ?? []).map((r: any) => ({
+      item_key: String(r.item_key ?? ''),
+      custom: Boolean(r.custom),
+      label: typeof r.label === 'string' ? r.label : null,
+      have: Boolean(r.have),
+      got: Boolean(r.got),
+    }));
+  }
+
+  async setGroceryItem(weekStart: string, key: string, have: boolean, got: boolean): Promise<void> {
+    await this.rpcOrThrow('set_grocery_item', { week: weekStart, item: key, has_it: have, got_it: got }, 'Could not save that.');
+  }
+
+  async addGroceryItem(weekStart: string, label: string): Promise<string> {
+    return String(await this.rpcOrThrow('add_grocery_item', { week: weekStart, item_label: label.trim() }, 'Could not add that.'));
+  }
+
+  async removeGroceryItem(weekStart: string, key: string): Promise<void> {
+    await this.rpcOrThrow('remove_grocery_item', { week: weekStart, item: key }, 'Could not remove that.');
+  }
+
+  async getFamily(): Promise<FamilyState> {
+    const meId = await this.myId();
+    // RLS: my family's members, plus my own rows (which is where invites are).
+    const { data: rows, error } = await this.sb
+      .from('family_members')
+      .select('family_id, user_id, status, invited_by, created_at')
+      .order('created_at', { ascending: true });
+    if (error) throw new Error(planError(error, 'Could not load your family.'));
+    const all = rows ?? [];
+    const familyId = all.find((r: any) => r.user_id === meId && r.status === 'active')?.family_id ?? null;
+    const inviteRows = all.filter((r: any) => r.user_id === meId && r.status === 'invited');
+    const familyIds = [...new Set([familyId, ...inviteRows.map((r: any) => r.family_id)].filter(Boolean))];
+    const { data: fams } = familyIds.length
+      ? await this.sb.from('families').select('id, name, admin_id, created_at').in('id', familyIds)
+      : { data: [] as any[] };
+    const famById = new Map<string, Family>((fams ?? []).map((f: any) => [f.id, f as Family]));
+    const memberRows = familyId ? all.filter((r: any) => r.family_id === familyId) : [];
+    const people = await this.usersById([
+      ...memberRows.map((r: any) => r.user_id),
+      ...inviteRows.map((r: any) => r.invited_by),
+    ]);
+    const family = familyId ? famById.get(familyId) ?? null : null;
+    // Admin first, then everyone in, then people still invited.
+    const rank = (r: any) => (family && r.user_id === family.admin_id ? 0 : r.status === 'active' ? 1 : 2);
+    return {
+      family,
+      am_admin: Boolean(family && family.admin_id === meId),
+      members: memberRows
+        .filter((r: any) => people.has(r.user_id))
+        .sort((a: any, b: any) => rank(a) - rank(b))
+        .map((r: any) => ({
+          user: people.get(r.user_id)!,
+          status: r.status === 'invited' ? 'invited' : 'active',
+          is_admin: Boolean(family && family.admin_id === r.user_id),
+        })),
+      invites: inviteRows
+        .filter((r: any) => famById.has(r.family_id))
+        .map((r: any) => ({
+          family: famById.get(r.family_id)!,
+          invited_by: r.invited_by ? people.get(r.invited_by) ?? null : null,
+        })),
+    };
+  }
+
+  async createFamily(name: string): Promise<void> {
+    await this.rpcOrThrow('create_family', { family_name: name.trim() }, 'Could not make the family.');
+  }
+
+  async inviteToFamily(handle: string): Promise<FamilyInviteResult> {
+    const result = await this.rpcOrThrow(
+      'invite_to_family',
+      { invitee_handle: cleanHandle(handle) },
+      'Could not send that invite.',
+    );
+    return (['ok', 'not_found', 'self', 'already', 'full'].includes(result) ? result : 'not_found') as FamilyInviteResult;
+  }
+
+  async respondFamilyInvite(familyId: string, accept: boolean): Promise<void> {
+    await this.rpcOrThrow('respond_family_invite', { target_family: familyId, accept }, 'Could not answer that invite.');
+  }
+
+  async leaveFamily(): Promise<void> {
+    await this.rpcOrThrow('leave_family', {}, 'Could not leave the family.');
+  }
+
+  async removeFamilyMember(userId: string): Promise<void> {
+    await this.rpcOrThrow('remove_family_member', { member: userId }, 'Could not remove them.');
+  }
+
+  async deleteFamily(): Promise<void> {
+    await this.rpcOrThrow('delete_family', {}, 'Could not delete the family.');
   }
 
   async getNotificationPrefs(): Promise<NotificationPrefs> {
