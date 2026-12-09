@@ -1,6 +1,6 @@
 # NiblGo Privacy Policy
 
-**Last updated: 18 October 2026** · **Effective: 18 October 2026**
+**Last updated: 9 December 2026** · **Effective: 9 December 2026**
 
 NiblGo is a photo-first app for sharing meals with friends. This policy explains
 what we collect, why, who we share it with, and what you can make us do about it.
@@ -27,6 +27,9 @@ Questions, requests, or complaints: **privacy@niblgo.com**.
   you would not want seen outside the app.
 - If a post is shared out of the app, anyone with that link can see the post on
   niblgo.com without an account (section 5).
+- Your meal plan, your own recipes and your grocery list are private to you,
+  unless you join a family: then the people in it share one meal plan and one
+  grocery list (section 5).
 - You can delete your account from inside the app, and it really deletes.
 - Section 7 covers your legal rights, including in the EU/UK and California.
 
@@ -51,6 +54,10 @@ Questions, requests, or complaints: **privacy@niblgo.com**.
 | Follows and blocks | As you use them | To build your feed and enforce your blocks |
 | Reports about content or people | When you report | Safety and moderation (section 6) |
 | Feedback and bug reports | When you send them | To fix and improve the app |
+| Your meal plan: the meals you put on which day and meal, from posts or typed in by you | When you use the meal plan | To show you your plan and build your grocery list |
+| Recipes you make for your plan, written by you or formatted by AI, including just a list of ingredients | When you make one | So you can see the recipe and plan it again |
+| Your grocery list: what you tick as already at home or in the cart, and anything you add by hand | When you use the grocery list | To keep your list as you left it |
+| Family: the family's name, the people you invite (by handle), invites you accept or decline, the meals you add or vote on, and the admin's decisions | When you use families | To run a shared meal plan and grocery list with the people you choose |
 
 ### Collected automatically
 
@@ -84,7 +91,9 @@ Two features send text off our servers, both only when you ask for them.
 
 **Recipe cards.** When you tap the button to turn a blurb into a recipe card,
 **the text of that blurb** is sent to **Anthropic** (Anthropic PBC, USA) for
-formatting into structured ingredients and steps.
+formatting into structured ingredients and steps. The same goes for a meal on
+your meal plan: when you choose "Format with AI", **the description you typed**
+is sent to Anthropic in the same way.
 
 **Nutrition estimates.** When you tap to estimate nutrition, **your ingredient
 list** is sent to Anthropic to convert quantities into weights ("2 cloves of
@@ -117,7 +126,7 @@ data, and we do not share it for advertising.
 | Provider | What they handle | Where |
 | --- | --- | --- |
 | **Supabase** | Accounts, database, photo storage, server functions | United States |
-| **Anthropic** | Blurb text and ingredient lists, only when you ask for a recipe card or a nutrition estimate (section 3) | USA |
+| **Anthropic** | Blurb text, meal descriptions and ingredient lists, only when you ask for a recipe card or a nutrition estimate (section 3) | USA |
 | **USDA FoodData Central** | Plain food names only, when you ask for a nutrition estimate | USA |
 | **Resend** | Your email address and the email itself, to send account emails (confirming your account, resetting your password) | USA |
 | **Cloudflare** | Hosts niblgo.com, including the pages behind shared post links; sees standard request data such as IP address | USA |
@@ -149,7 +158,20 @@ Contractual Clauses with the provider concerned.
   A link shared from the app also carries the sharer's handle, so the page can
   suggest it as an invite code.
 - **Private to you:** your email, saved posts, blocked accounts, your reports,
-  and your feedback.
+  and your feedback. So are your meal plan, the recipes you make for it and
+  your grocery list, unless you are in a family (below).
+- **Shared with your family, if you join one:** everyone in the family sees
+  the family's name and who is in it (names, handles and profile photos), the
+  family's meal plan (each meal, who added it, and how people voted), the
+  recipes on that plan, and the shared grocery list, including what has been
+  ticked off. Family members are told in the app (and by a notification on
+  their phone) when someone adds or asks for a meal, and you are told when
+  the admin approves yours. Someone you invite sees the family's name and who
+  invited them, but nothing else until they join. While you are in a family,
+  your own plan is set aside, not shared, and comes back if you leave. Meals
+  you added to a family plan stay on it after you leave, and so does a recipe
+  of yours that is on one of them, until you delete it. Nobody outside the
+  family can see any of it.
 - **Between you and the recipient:** direct messages. **No other user** can read
   a conversation you are in — that is enforced by database rules, not merely by
   the app, so it holds even against a modified client.
@@ -200,7 +222,10 @@ Whoever and wherever you are, you can:
   anything.
 - **Correct it.** Edit your profile in the app, or ask us.
 - **Delete it.** Settings → Account → Delete account. This removes your profile,
-  posts, recipes, photos, comments, messages, follows and likes. Reports and
+  posts, recipes, photos, comments, messages, follows and likes, your own meal
+  plan, the recipes you made for it, your grocery list, your votes, and any
+  family you run (with its meal plan and grocery list). Meals you added to
+  someone else's family plan stay there, no longer linked to you. Reports and
   feedback are retained as described in section 6.
 - **Take it elsewhere.** The copy we send is JSON.
 - **Object or restrict.** Tell us and we will consider it.
@@ -231,6 +256,7 @@ longer.
 | --- | --- |
 | Account, posts, photos, messages | Until you delete them or delete your account |
 | How you use the app (app opens, posts you saw, recipes opened, invites) | Until you delete your account |
+| Meal plans, your recipes and grocery lists | Until you remove them or delete your account. A family's plan and grocery list are kept until the family's admin deletes the family |
 | Reports and reported-content copies | While relevant to safety: the copy of the reported content is kept for 2 years after the report is closed, so repeat behaviour is visible, and then deleted. The record that a report was made, and its outcome, stays |
 | Feedback and bug reports | While relevant to the problem reported (no longer linked to you once your account is deleted) |
 | Server logs | As retained by our hosting provider |
